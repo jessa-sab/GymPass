@@ -1,0 +1,204 @@
+rules_version = '2';
+
+// GymPass security rules.
+// Rule of thumb: check the UID and the role first (see the Firebase plan).
+//   - Members read only their own data and can never change their role or plan.
+//   - Staff can read members, add classes and record check-ins.
+//   - Booking changes must update the class slot count in the same transaction,
+//     so slots cannot be skipped, double-counted or overbooked.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function membershipPath(uid) {
+      return /databases/$(database)/documents/memberships/$(uid);
+    }
+
+    function classPath(classId) {
+      return /databases/$(database)/documents/classes/$(classId);
+    }
+
+    function myBookingPath(classId) {
+      return /databases/$(database)/documents/bookings/$(classId + '_' + request.auth.uid);
+    }
+
+    function isStaff() {
+      return signedIn()
+        && exists(userPath(request.auth.uid))
+        && get(userPath(request.auth.uid)).data.role == 'staff';
+    }
+
+    function hasActiveMembership(uid) {
+      return exists(membershipPath(uid))
+        && get(membershipPath(uid)).data.expiresAt > request.time;
+    }
+
+    function isText(value, maxLength) {
+      return value is string && value.size() > 0 && value.size() <= maxLength;
+    }
+
+    // The class slot count changes by exactly [delta] in the same write.
+    function classCountChangedBy(classId, delta) {
+      return getAfter(classPath(classId)).data.bookedCount
+        == get(classPath(classId)).data.bookedCount + delta;
+    }
+
+    // ---------- users/{uid} ----------
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+
+      // New accounts are always members. The staff role is given by the gym
+      // admin in the Firebase console, never by the app.
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(['fullName', 'email', 'role', 'createdAt'])
+        && request.resource.data.keys().hasAll(['fullName', 'email', 'role', 'createdAt'])
+        && request.resource.data.role == 'member'
+        && isText(request.resource.data.fullName, 60)
+        && request.resource.data.email is string
+        && request.resource.data.email.lower() == request.auth.token.email.lower()
+        && request.resource.data.createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // ---------- memberships/{uid} ----------
+    match /memberships/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+
+      // A new member may create only their own short Trial plan, once.
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(['plan', 'startedAt', 'expiresAt'])
+        && request.resource.data.keys().hasAll(['plan', 'startedAt', 'expiresAt'])
+        && request.resource.data.plan == 'Trial'
+        && request.resource.data.startedAt == request.time
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt <= request.time + duration.value(8, 'd');
+
+      // Renewals and plan changes are done by the gym admin in the console.
+      allow update, delete: if false;
+    }
+
+    // ---------- classes/{classId} ----------
+    match /classes/{classId} {
+      allow read: if signedIn();
+
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['name', 'instructor', 'startsAt',
+             'durationMinutes', 'capacity', 'bookedCount', 'createdAt'])
+        && request.resource.data.keys().hasAll(['name', 'instructor', 'startsAt',
+             'durationMinutes', 'capacity', 'bookedCount', 'createdAt'])
+        && isText(request.resource.data.name, 60)
+        && isText(request.resource.data.instructor, 60)
+        && request.resource.data.startsAt is timestamp
+        && request.resource.data.startsAt > request.time
+        && request.resource.data.durationMinutes is int
+        && request.resource.data.durationMinutes > 0
+        && request.resource.data.durationMinutes <= 240
+        && request.resource.data.capacity is int
+        && request.resource.data.capacity >= 1
+        && request.resource.data.capacity <= 100
+        && request.resource.data.bookedCount == 0
+        && request.resource.data.createdAt == request.time;
+
+      // Members may only move bookedCount by one, together with their own
+      // booking document, before the class starts, and never above capacity.
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bookedCount'])
+        && resource.data.startsAt > request.time
+        && (
+          // Book: +1 and my booking becomes "booked".
+          (request.resource.data.bookedCount == resource.data.bookedCount + 1
+            && request.resource.data.bookedCount <= resource.data.capacity
+            && getAfter(myBookingPath(classId)).data.status == 'booked'
+            && (!exists(myBookingPath(classId))
+                || get(myBookingPath(classId)).data.status == 'cancelled'))
+          ||
+          // Cancel: -1 and my booking becomes "cancelled".
+          (request.resource.data.bookedCount == resource.data.bookedCount - 1
+            && request.resource.data.bookedCount >= 0
+            && get(myBookingPath(classId)).data.status == 'booked'
+            && getAfter(myBookingPath(classId)).data.status == 'cancelled')
+        );
+
+      allow delete: if false;
+    }
+
+    // ---------- bookings/{classId_uid} ----------
+    match /bookings/{bookingId} {
+      // A single booking: mine (the id ends with my uid) or any booking for staff.
+      // Checked on the id so a transaction can read a booking that does not exist yet.
+      allow get: if signedIn()
+        && (bookingId.matches('^.+_' + request.auth.uid + '$') || isStaff());
+
+      // Lists must be filtered to my uid (staff may list all).
+      allow list: if signedIn()
+        && (resource.data.uid == request.auth.uid || isStaff());
+
+      // The id is classId_uid, so a member can hold only one booking per class.
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && bookingId == request.resource.data.classId + '_' + request.auth.uid
+        && request.resource.data.keys().hasOnly(['classId', 'uid', 'memberName',
+             'className', 'instructor', 'classStartsAt', 'status', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['classId', 'uid', 'memberName',
+             'className', 'instructor', 'classStartsAt', 'status', 'updatedAt'])
+        && request.resource.data.status == 'booked'
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.classStartsAt == get(classPath(request.resource.data.classId)).data.startsAt
+        && hasActiveMembership(request.auth.uid)
+        && classCountChangedBy(request.resource.data.classId, 1);
+
+      // Only the status can change, and the slot count must follow it.
+      allow update: if isOwner(resource.data.uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time
+        && (
+          (resource.data.status == 'cancelled'
+            && request.resource.data.status == 'booked'
+            && hasActiveMembership(request.auth.uid)
+            && classCountChangedBy(resource.data.classId, 1))
+          ||
+          (resource.data.status == 'booked'
+            && request.resource.data.status == 'cancelled'
+            && classCountChangedBy(resource.data.classId, -1))
+        );
+
+      allow delete: if false;
+    }
+
+    // ---------- checkins/{checkinId} ----------
+    match /checkins/{checkinId} {
+      allow read: if signedIn()
+        && (resource.data.uid == request.auth.uid || isStaff());
+
+      // Only staff record visits, only for members with an active plan,
+      // and the time always comes from the server.
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['uid', 'memberName', 'plan',
+             'staffUid', 'staffName', 'checkedInAt'])
+        && request.resource.data.keys().hasAll(['uid', 'memberName', 'plan',
+             'staffUid', 'staffName', 'checkedInAt'])
+        && request.resource.data.staffUid == request.auth.uid
+        && request.resource.data.checkedInAt == request.time
+        && exists(userPath(request.resource.data.uid))
+        && get(userPath(request.resource.data.uid)).data.role == 'member'
+        && hasActiveMembership(request.resource.data.uid);
+
+      // Visit records cannot be edited or removed from the app.
+      allow update, delete: if false;
+    }
+  }
+}

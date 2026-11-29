@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "356068744279",
+    "project_id": "gympass-65b2a",
+    "storage_bucket": "gympass-65b2a.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:356068744279:android:65980f33bd3afd071e5712",
+        "android_client_info": {
+          "package_name": "com.cc105.gympass"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "356068744279-l5kvaeuh225c8a5h5k1hrf2a5ffl2kjj.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD18eaNFrEbDHBuVl0tvmm6uokdF9Ch-Bw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "356068744279-l5kvaeuh225c8a5h5k1hrf2a5ffl2kjj.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
